@@ -1,0 +1,743 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Flappy Kiro</title>
+  <style>
+    * {
+      margin: 0;
+      padding: 0;
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      overflow: hidden;
+      background: #1a1a2e;
+    }
+
+    #game-container {
+      width: 100vw;
+      display: flex;
+      flex-direction: column;
+      align-items: stretch;
+    }
+
+    #gameCanvas {
+      display: block;
+      width: 100%;
+      height: 500px;
+    }
+
+    #score-bar {
+      width: 100%;
+      background: #1a1a2e;
+      padding: 10px 20px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+
+    #score-bar span {
+      color: #FFFFFF;
+      font-family: 'Courier New', monospace;
+      font-size: 18px;
+      font-weight: bold;
+    }
+  </style>
+</head>
+<body>
+  <div id="game-container">
+    <canvas id="gameCanvas"></canvas>
+    <div id="score-bar">
+      <span id="score-display">Score: 0</span>
+      <span id="high-score-display">High: 0</span>
+    </div>
+  </div>
+
+  <script>
+    // ===== Game Constants =====
+    const CANVAS_WIDTH = window.innerWidth;
+    const CANVAS_HEIGHT = 500;
+
+    // Physics
+    const GRAVITY = 800;              // px/sec²
+    const FLAP_VELOCITY = -300;       // px/sec (upward)
+    const TERMINAL_VELOCITY = 500;    // px/sec (max downward)
+
+    // Pipes
+    const PIPE_SPEED = 120;           // px/sec
+    const PIPE_GAP = 140;             // pixels (vertical gap between top and bottom pipe)
+    const PIPE_SPACING = 350;         // pixels (horizontal distance between pipe pairs)
+    const PIPE_WIDTH = 52;            // pixels
+    const CAP_HEIGHT = 20;            // pixels
+    const CAP_OVERHANG = 3;           // pixels on each side
+    const MIN_GAP_EDGE = 50;          // min distance from canvas edge
+
+    // Timing
+    const DELTA_TIME_CAP = 0.1;       // 100ms cap
+
+    // Effects
+    const SHAKE_DURATION = 300;       // ms
+    const SHAKE_MAGNITUDE = 5;        // pixels max offset
+
+    // Storage
+    const STORAGE_KEY = 'flappyKiro_highScore';
+
+    // State machine
+    const STATE = {
+      MENU: 'menu',
+      PLAYING: 'playing',
+      PAUSED: 'paused',
+      GAME_OVER: 'gameOver'
+    };
+
+    // ===== Canvas Setup =====
+    const canvas = document.getElementById('gameCanvas');
+    canvas.width = CANVAS_WIDTH;
+    canvas.height = CANVAS_HEIGHT;
+    const ctx = canvas.getContext('2d');
+
+    // ===== Score Manager =====
+    function loadHighScore() {
+      try {
+        const val = parseInt(localStorage.getItem(STORAGE_KEY), 10);
+        return (Number.isInteger(val) && val >= 0) ? val : 0;
+      } catch { return 0; }
+    }
+
+    function saveHighScore(score) {
+      try { localStorage.setItem(STORAGE_KEY, score.toString()); }
+      catch { /* silently fail */ }
+    }
+
+    // ===== Game State Variables =====
+    let score = 0;
+    let highScore = loadHighScore();
+
+    // ===== Audio Manager =====
+    function createAudioManager() {
+      const sounds = {};
+
+      function load(name, src) {
+        try {
+          const audio = new Audio(src);
+          audio.preload = 'auto';
+          sounds[name] = audio;
+        } catch { sounds[name] = null; }
+      }
+
+      function play(name, options = {}) {
+        const sound = sounds[name];
+        if (!sound) return;
+        try {
+          if (options.loop) sound.loop = true;
+          if (options.volume !== undefined) sound.volume = options.volume;
+          sound.currentTime = 0;
+          sound.play().catch(() => {});
+        } catch { /* silently fail */ }
+      }
+
+      function stop(name) {
+        const sound = sounds[name];
+        if (!sound) return;
+        try { sound.pause(); sound.currentTime = 0; } catch {}
+      }
+
+      return { load, play, stop };
+    }
+
+    const audioManager = createAudioManager();
+    audioManager.load('jump', 'assets/jump.wav');
+    audioManager.load('gameOver', 'assets/game_over.wav');
+    audioManager.load('score', 'assets/score.wav');
+    audioManager.load('background', 'assets/background.wav');
+
+    // ===== Game State =====
+    let gameState = STATE.MENU;
+    let spriteLoadError = false;
+    let lastTimestamp = 0;
+    let screenShakeTimer = 0;
+    let pipes = [];
+    let particles = [];
+    let scorePopups = [];
+
+    // ===== Ghosty Data Model =====
+    const ghosty = {
+      x: 80,
+      y: CANVAS_HEIGHT / 2,
+      prevY: CANVAS_HEIGHT / 2,
+      width: 40,
+      height: 40,
+      velocity: 0,
+      rotation: 0,
+      sprite: null
+    };
+
+    // ===== Sprite Loading =====
+    const ghostyImage = new Image();
+    ghostyImage.onload = function() {
+      ghosty.sprite = ghostyImage;
+    };
+    ghostyImage.onerror = function() {
+      spriteLoadError = true;
+      gameState = STATE.MENU;
+    };
+    ghostyImage.src = 'assets/ghosty.png';
+
+    // ===== Cloud Data Model =====
+    const clouds = [];
+    const CLOUD_COUNT = Math.floor(Math.random() * 4) + 3; // 3-6 clouds
+
+    for (let i = 0; i < CLOUD_COUNT; i++) {
+      const y = Math.random() * (CANVAS_HEIGHT * 0.7);
+      const width = Math.random() * 60 + 60;   // 60-120px wide
+      const height = Math.random() * 20 + 30;  // 30-50px tall
+      // Lower clouds (higher y) move faster for depth effect
+      const normalizedY = y / (CANVAS_HEIGHT * 0.7); // 0 = top, 1 = bottom of cloud zone
+      const speed = 20 + normalizedY * 60;           // 20-80 px/sec
+      const opacity = 0.3 + Math.random() * 0.4;    // 0.3-0.7
+
+      clouds.push({
+        x: Math.random() * CANVAS_WIDTH,
+        y: y,
+        width: width,
+        height: height,
+        speed: speed,
+        opacity: opacity
+      });
+    }
+
+    // ===== State Machine =====
+    function transitionTo(newState) {
+      const previousState = gameState;
+
+      // Exit actions for the current state
+      // (none needed currently, but structure supports it)
+
+      // Update state
+      gameState = newState;
+
+      // Entry actions for the new state
+      switch (newState) {
+        case STATE.PLAYING:
+          if (previousState === STATE.PAUSED) {
+            // Resuming from pause: resume background music, reset timestamp
+            audioManager.play('background', { loop: true, volume: 0.3 });
+            lastTimestamp = 0; // Prevents deltaTime spike on resume
+          } else if (previousState === STATE.MENU) {
+            // Starting from menu: begin gameplay
+            audioManager.play('background', { loop: true, volume: 0.3 });
+          } else if (previousState === STATE.GAME_OVER) {
+            // Restarting from game over: reset everything and begin
+            audioManager.play('background', { loop: true, volume: 0.3 });
+          }
+          break;
+
+        case STATE.GAME_OVER:
+          audioManager.play('gameOver');
+          audioManager.stop('background');
+          screenShakeTimer = SHAKE_DURATION;
+          // Save high score if exceeded
+          if (score > highScore) {
+            highScore = score;
+            saveHighScore(highScore);
+          }
+          break;
+
+        case STATE.PAUSED:
+          audioManager.stop('background');
+          break;
+      }
+    }
+
+    // ===== Game Actions =====
+    function startGame() {
+      // Reset ghosty position and velocity
+      ghosty.y = CANVAS_HEIGHT / 2;
+      ghosty.prevY = CANVAS_HEIGHT / 2;
+      ghosty.velocity = 0;
+      ghosty.rotation = 0;
+
+      // Clear pipes and particles
+      pipes = [];
+      particles = [];
+      scorePopups = [];
+
+      // Reset score
+      score = 0;
+
+      // Reset timing and effects
+      lastTimestamp = 0;
+      screenShakeTimer = 0;
+
+      // Transition to playing state
+      transitionTo(STATE.PLAYING);
+    }
+
+    // ===== Input Handler =====
+    function flap() {
+      ghosty.velocity = FLAP_VELOCITY;
+      audioManager.play('jump');
+    }
+
+    function handleKeyDown(event) {
+      switch (event.code) {
+        case 'Space':
+          event.preventDefault(); // prevent page scroll
+          if (gameState === STATE.PLAYING) flap();
+          else if (gameState === STATE.MENU || gameState === STATE.GAME_OVER) startGame();
+          break;
+        case 'Escape':
+        case 'KeyP':
+          if (gameState === STATE.PLAYING) transitionTo(STATE.PAUSED);
+          else if (gameState === STATE.PAUSED) transitionTo(STATE.PLAYING);
+          break;
+      }
+    }
+
+    function handleClick(event) {
+      if (gameState === STATE.PLAYING) flap();
+      else if (gameState === STATE.MENU || gameState === STATE.GAME_OVER) startGame();
+    }
+
+    function handleTouchStart(event) {
+      event.preventDefault(); // prevent double-firing with click
+      if (gameState === STATE.PLAYING) flap();
+      else if (gameState === STATE.MENU || gameState === STATE.GAME_OVER) startGame();
+    }
+
+    // Attach event listeners
+    document.addEventListener('keydown', handleKeyDown);
+    canvas.addEventListener('click', handleClick);
+    canvas.addEventListener('touchstart', handleTouchStart, { passive: false });
+
+    // ===== Physics Engine =====
+    function updatePhysics(dt) {
+      ghosty.velocity += GRAVITY * dt;
+      ghosty.velocity = Math.min(ghosty.velocity, TERMINAL_VELOCITY);
+      ghosty.velocity = Math.max(ghosty.velocity, FLAP_VELOCITY);
+      ghosty.prevY = ghosty.y;
+      ghosty.y += ghosty.velocity * dt;
+      ghosty.rotation = calculateRotation(ghosty.velocity);
+    }
+
+    function calculateRotation(velocity) {
+      // Map velocity from [FLAP_VELOCITY, TERMINAL_VELOCITY] to rotation angle [-30°, 45°]
+      // FLAP_VELOCITY = -300 → -30 degrees (upward tilt)
+      // TERMINAL_VELOCITY = 500 → 45 degrees (downward tilt)
+      const t = (velocity - FLAP_VELOCITY) / (TERMINAL_VELOCITY - FLAP_VELOCITY);
+      const minAngle = -30;
+      const maxAngle = 45;
+      const degrees = minAngle + t * (maxAngle - minAngle);
+      return degrees * (Math.PI / 180); // convert to radians
+    }
+
+    function lerp(prevY, currentY, t) {
+      return prevY + (currentY - prevY) * t;
+    }
+
+    // ===== Pipe System =====
+    function generatePipe() {
+      const minGapCenter = MIN_GAP_EDGE + PIPE_GAP / 2;
+      const maxGapCenter = CANVAS_HEIGHT - MIN_GAP_EDGE - PIPE_GAP / 2;
+      const gapCenter = Math.random() * (maxGapCenter - minGapCenter) + minGapCenter;
+      return {
+        x: CANVAS_WIDTH,
+        gapCenter: gapCenter,
+        scored: false
+      };
+    }
+
+    function updatePipes(dt) {
+      // Move all pipes left
+      for (const pipe of pipes) {
+        pipe.x -= PIPE_SPEED * dt;
+      }
+
+      // Generate new pipe when last pipe is far enough from right edge
+      if (pipes.length === 0 || pipes[pipes.length - 1].x <= CANVAS_WIDTH - PIPE_SPACING) {
+        pipes.push(generatePipe());
+      }
+
+      // Remove pipes that have scrolled off-screen
+      while (pipes.length > 0 && pipes[0].x + PIPE_WIDTH < 0) {
+        pipes.shift();
+      }
+    }
+
+    // ===== Collision Detection =====
+    function aabbIntersect(a, b) {
+      return a.x < b.x + b.width &&
+             a.x + a.width > b.x &&
+             a.y < b.y + b.height &&
+             a.y + a.height > b.y;
+    }
+
+    function checkCollisions() {
+      // Boundary check (top and bottom of canvas)
+      if (ghosty.y <= 0 || ghosty.y + ghosty.height >= CANVAS_HEIGHT) {
+        return true;
+      }
+      // Pipe AABB check
+      for (const pipe of pipes) {
+        // Top pipe bounds: from y=0 to gapCenter - PIPE_GAP/2
+        const topPipe = {
+          x: pipe.x,
+          y: 0,
+          width: PIPE_WIDTH,
+          height: pipe.gapCenter - PIPE_GAP / 2
+        };
+        // Bottom pipe bounds: from gapCenter + PIPE_GAP/2 to canvas bottom
+        const bottomPipe = {
+          x: pipe.x,
+          y: pipe.gapCenter + PIPE_GAP / 2,
+          width: PIPE_WIDTH,
+          height: CANVAS_HEIGHT - (pipe.gapCenter + PIPE_GAP / 2)
+        };
+
+        const ghostyBounds = {
+          x: ghosty.x,
+          y: ghosty.y,
+          width: ghosty.width,
+          height: ghosty.height
+        };
+
+        if (aabbIntersect(ghostyBounds, topPipe) || aabbIntersect(ghostyBounds, bottomPipe)) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    // ===== Scoring Logic =====
+    function checkScoring() {
+      for (const pipe of pipes) {
+        if (!pipe.scored && ghosty.x > pipe.x + PIPE_WIDTH) {
+          pipe.scored = true;
+          score++;
+
+          // Play score sound
+          audioManager.play('score');
+
+          // Create score popup animation
+          scorePopups.push({
+            x: ghosty.x + ghosty.width,
+            y: ghosty.y,
+            alpha: 1.0,
+            lifetime: 750,
+            age: 0
+          });
+
+          // Update high score if exceeded
+          if (score > highScore) {
+            highScore = score;
+            saveHighScore(highScore);
+          }
+        }
+      }
+    }
+
+    // ===== Score Bar =====
+    function renderScoreBar() {
+      document.getElementById('score-display').textContent = 'Score: ' + score;
+      document.getElementById('high-score-display').textContent = 'High: ' + highScore;
+    }
+
+    // ===== Rendering =====
+    function renderBackground() {
+      ctx.fillStyle = '#87CEEB'; // sky blue
+      ctx.fillRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
+    }
+
+    function updateClouds(dt) {
+      for (const cloud of clouds) {
+        cloud.x -= cloud.speed * dt;
+        // Wrap to right edge when exiting left
+        if (cloud.x + cloud.width < 0) {
+          cloud.x = CANVAS_WIDTH + Math.random() * 100;
+          cloud.y = Math.random() * (CANVAS_HEIGHT * 0.7);
+        }
+      }
+    }
+
+    function renderClouds() {
+      for (const cloud of clouds) {
+        ctx.save();
+        ctx.globalAlpha = cloud.opacity;
+        ctx.fillStyle = '#FFFFFF';
+        // Draw rounded rectangle
+        const radius = cloud.height / 2;
+        ctx.beginPath();
+        ctx.moveTo(cloud.x + radius, cloud.y);
+        ctx.lineTo(cloud.x + cloud.width - radius, cloud.y);
+        ctx.quadraticCurveTo(cloud.x + cloud.width, cloud.y, cloud.x + cloud.width, cloud.y + radius);
+        ctx.lineTo(cloud.x + cloud.width, cloud.y + cloud.height - radius);
+        ctx.quadraticCurveTo(cloud.x + cloud.width, cloud.y + cloud.height, cloud.x + cloud.width - radius, cloud.y + cloud.height);
+        ctx.lineTo(cloud.x + radius, cloud.y + cloud.height);
+        ctx.quadraticCurveTo(cloud.x, cloud.y + cloud.height, cloud.x, cloud.y + cloud.height - radius);
+        ctx.lineTo(cloud.x, cloud.y + radius);
+        ctx.quadraticCurveTo(cloud.x, cloud.y, cloud.x + radius, cloud.y);
+        ctx.closePath();
+        ctx.fill();
+        ctx.restore();
+      }
+    }
+
+    function renderPipes() {
+      for (const pipe of pipes) {
+        const topHeight = pipe.gapCenter - PIPE_GAP / 2;
+        const bottomY = pipe.gapCenter + PIPE_GAP / 2;
+        const bottomHeight = CANVAS_HEIGHT - bottomY;
+        const capWidth = PIPE_WIDTH + CAP_OVERHANG * 2;
+
+        // Top pipe body
+        ctx.fillStyle = '#2ecc71';
+        ctx.fillRect(pipe.x, 0, PIPE_WIDTH, topHeight);
+
+        // Top pipe cap (at bottom of top segment, adjacent to gap)
+        ctx.fillStyle = '#27ae60';
+        ctx.fillRect(pipe.x - CAP_OVERHANG, topHeight - CAP_HEIGHT, capWidth, CAP_HEIGHT);
+
+        // Bottom pipe body
+        ctx.fillStyle = '#2ecc71';
+        ctx.fillRect(pipe.x, bottomY, PIPE_WIDTH, bottomHeight);
+
+        // Bottom pipe cap (at top of bottom segment, adjacent to gap)
+        ctx.fillStyle = '#27ae60';
+        ctx.fillRect(pipe.x - CAP_OVERHANG, bottomY, capWidth, CAP_HEIGHT);
+      }
+    }
+
+    function renderGhosty(interpolation) {
+      if (!ghosty.sprite) return;
+
+      const renderY = lerp(ghosty.prevY, ghosty.y, interpolation);
+
+      ctx.save();
+      ctx.translate(ghosty.x + ghosty.width / 2, renderY + ghosty.height / 2);
+      ctx.rotate(ghosty.rotation);
+      ctx.drawImage(ghosty.sprite, -ghosty.width / 2, -ghosty.height / 2, ghosty.width, ghosty.height);
+      ctx.restore();
+    }
+
+    // ===== Particle System =====
+    function emitParticle() {
+      if (particles.length >= 50) return;
+      particles.push({
+        x: ghosty.x,
+        y: ghosty.y + ghosty.height / 2,
+        alpha: 0.6,
+        size: Math.random() * 3 + 3, // 3-6 px
+        lifetime: Math.random() * 300 + 200, // 200-500 ms
+        age: 0,
+        vx: -(PIPE_SPEED * 0.1),
+        vy: Math.random() * 40 - 20 // -20 to 20
+      });
+    }
+
+    function updateParticles(dt) {
+      for (let i = particles.length - 1; i >= 0; i--) {
+        const p = particles[i];
+        p.age += dt * 1000;
+        if (p.age >= p.lifetime) {
+          particles.splice(i, 1);
+          continue;
+        }
+        p.x += p.vx * dt;
+        p.y += p.vy * dt;
+        p.alpha = 0.6 * (1 - p.age / p.lifetime);
+      }
+    }
+
+    function renderParticles() {
+      ctx.fillStyle = '#FFFFFF';
+      for (const p of particles) {
+        ctx.globalAlpha = p.alpha;
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.globalAlpha = 1.0;
+    }
+
+    // ===== Screen Shake =====
+    function getShakeOffset() {
+      if (screenShakeTimer <= 0) return { x: 0, y: 0 };
+      return {
+        x: (Math.random() * 2 - 1) * SHAKE_MAGNITUDE,
+        y: (Math.random() * 2 - 1) * SHAKE_MAGNITUDE
+      };
+    }
+
+    function updateScreenShake(dt) {
+      if (screenShakeTimer > 0) {
+        screenShakeTimer -= dt * 1000;
+        if (screenShakeTimer < 0) screenShakeTimer = 0;
+      }
+    }
+
+    function renderMenuOverlay() {
+      ctx.fillStyle = 'white';
+      ctx.textAlign = 'center';
+
+      // Game title
+      ctx.font = 'bold 48px Arial, sans-serif';
+      ctx.fillText('Flappy Kiro', CANVAS_WIDTH / 2, CANVAS_HEIGHT / 2 - 100);
+
+      // Ghosty sprite centered
+      if (spriteLoadError) {
+        ctx.font = 'bold 24px Arial, sans-serif';
+        ctx.fillStyle = 'red';
+        ctx.fillText('Failed to load ghosty.png', CANVAS_WIDTH / 2, CANVAS_HEIGHT / 2);
+        ctx.fillStyle = 'white';
+      } else if (ghosty.sprite) {
+        ctx.drawImage(
+          ghosty.sprite,
+          CANVAS_WIDTH / 2 - ghosty.width / 2,
+          CANVAS_HEIGHT / 2 - ghosty.height / 2,
+          ghosty.width,
+          ghosty.height
+        );
+      }
+
+      // Best score
+      ctx.font = 'bold 24px Arial, sans-serif';
+      ctx.fillText('Best: ' + highScore, CANVAS_WIDTH / 2, CANVAS_HEIGHT / 2 + 50);
+
+      // Start instructions
+      ctx.fillText('Press Space or Click to Start', CANVAS_WIDTH / 2, CANVAS_HEIGHT / 2 + 90);
+    }
+
+    function renderPauseOverlay() {
+      // Semi-transparent dark overlay
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.5)';
+      ctx.fillRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
+
+      // Paused text
+      ctx.fillStyle = 'white';
+      ctx.textAlign = 'center';
+      ctx.font = 'bold 48px Arial, sans-serif';
+      ctx.fillText('PAUSED', CANVAS_WIDTH / 2, CANVAS_HEIGHT / 2 - 20);
+
+      // Resume instructions
+      ctx.font = 'bold 24px Arial, sans-serif';
+      ctx.fillText('Press Escape or P to Resume', CANVAS_WIDTH / 2, CANVAS_HEIGHT / 2 + 30);
+    }
+
+    function renderGameOverOverlay() {
+      // Semi-transparent dark overlay
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.5)';
+      ctx.fillRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
+
+      // Game Over text
+      ctx.fillStyle = 'white';
+      ctx.textAlign = 'center';
+      ctx.font = 'bold 48px Arial, sans-serif';
+      ctx.fillText('Game Over', CANVAS_WIDTH / 2, CANVAS_HEIGHT / 2 - 40);
+
+      // Final score
+      ctx.font = 'bold 24px Arial, sans-serif';
+      ctx.fillText('Score: ' + score, CANVAS_WIDTH / 2, CANVAS_HEIGHT / 2 + 10);
+
+      // Restart instructions
+      ctx.fillText('Press Space or Click to Restart', CANVAS_WIDTH / 2, CANVAS_HEIGHT / 2 + 50);
+    }
+
+    // ===== Score Popup System =====
+    function updateScorePopups(dt) {
+      for (let i = scorePopups.length - 1; i >= 0; i--) {
+        const popup = scorePopups[i];
+        popup.age += dt * 1000;
+        popup.y -= 50 * dt;
+        popup.alpha = 1.0 - (popup.age / popup.lifetime);
+
+        if (popup.age >= popup.lifetime) {
+          scorePopups.splice(i, 1);
+        }
+      }
+    }
+
+    function renderScorePopups() {
+      if (scorePopups.length === 0) return;
+
+      ctx.font = 'bold 20px Arial, sans-serif';
+      ctx.fillStyle = 'white';
+      ctx.textAlign = 'left';
+      ctx.shadowColor = 'rgba(0, 0, 0, 0.5)';
+      ctx.shadowBlur = 3;
+
+      for (const popup of scorePopups) {
+        ctx.globalAlpha = popup.alpha;
+        ctx.fillText('+1', popup.x, popup.y);
+      }
+
+      ctx.globalAlpha = 1.0;
+      ctx.shadowColor = 'transparent';
+      ctx.shadowBlur = 0;
+    }
+
+    // ===== Main Game Loop =====
+    function gameLoop(timestamp) {
+      // Calculate delta time
+      if (lastTimestamp === 0) {
+        lastTimestamp = timestamp;
+        requestAnimationFrame(gameLoop);
+        return;
+      }
+
+      let dt = (timestamp - lastTimestamp) / 1000;
+      dt = Math.min(dt, DELTA_TIME_CAP); // cap at 100ms
+      lastTimestamp = timestamp;
+
+      // Update logic (only during PLAYING state)
+      if (gameState === STATE.PLAYING) {
+        updatePhysics(dt);
+        updatePipes(dt);
+        if (checkCollisions()) {
+          transitionTo(STATE.GAME_OVER);
+        } else {
+          checkScoring();
+        }
+        emitParticle();
+        updateParticles(dt);
+      }
+
+      // Update visual effects regardless of state (shake decays, popups fade)
+      updateScreenShake(dt);
+      updateScorePopups(dt);
+      updateClouds(dt);
+
+      // Render
+      const shakeOffset = getShakeOffset();
+      ctx.save();
+      ctx.translate(shakeOffset.x, shakeOffset.y);
+
+      renderBackground();
+      renderClouds();
+      renderPipes();
+      renderParticles();
+      renderGhosty(1.0);
+
+      ctx.restore();
+
+      // Render overlays outside shake
+      if (gameState === STATE.MENU) renderMenuOverlay();
+      if (gameState === STATE.PAUSED) renderPauseOverlay();
+      if (gameState === STATE.GAME_OVER) renderGameOverOverlay();
+
+      // Score popups rendered outside shake
+      renderScorePopups();
+
+      // Update score bar DOM
+      renderScoreBar();
+
+      requestAnimationFrame(gameLoop);
+    }
+
+    // Start the game loop
+    requestAnimationFrame(gameLoop);
+  </script>
+</body>
+</html>
